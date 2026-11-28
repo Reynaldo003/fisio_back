@@ -2,6 +2,7 @@ import re
 import unicodedata
 from datetime import datetime, timedelta
 
+from django.conf import settings
 from django.contrib.auth.models import User
 
 from .models import BloqueoHorario, Cita, Clinica, Paciente
@@ -332,13 +333,67 @@ def validar_conflicto_cita(*, profesional_id, fecha, hora_inicio, hora_termina, 
 
 
 def profesional_publico_default(clinica):
-    target = normalizar_nombre(PUBLIC_DEFAULT_PRO_NAME)
-    for user in User.objects.filter(is_active=True, staff_profile__isnull=False).order_by("id"):
-        full_name = normalizar_nombre(f"{user.first_name} {user.last_name}")
-        username = normalizar_nombre(user.username)
-        if full_name == target or username == target:
-            return user
-    return getattr(clinica, "propietario", None)
+    profesionales = profesionales_publicos(clinica)
+    return profesionales[0] if profesionales else None
+
+
+def profesionales_publicos(clinica):
+    prioridades = getattr(
+        settings,
+        "PUBLIC_BOOKING_PROFESSIONALS",
+        (PUBLIC_DEFAULT_PRO_NAME, "kitzia"),
+    )
+    candidatos = list(
+        User.objects.filter(
+            is_active=True,
+            staff_profile__isnull=False,
+        ).order_by("id")
+    )
+
+    propietario = getattr(clinica, "propietario", None)
+    if propietario and propietario.is_active and all(
+        user.id != propietario.id for user in candidatos
+    ):
+        candidatos.append(propietario)
+
+    seleccionados = []
+    for prioridad in prioridades:
+        target = normalizar_nombre(prioridad)
+        if not target:
+            continue
+        disponibles = [
+            user
+            for user in candidatos
+            if all(existing.id != user.id for existing in seleccionados)
+        ]
+        coincidencia = next(
+            (
+                user
+                for user in disponibles
+                if normalizar_nombre(user.username) == target
+            ),
+            None,
+        )
+        if not coincidencia:
+            coincidencia = next(
+                (
+                    user
+                    for user in disponibles
+                    if target
+                    == normalizar_nombre(f"{user.first_name} {user.last_name}")
+                    or target
+                    in normalizar_nombre(
+                        f"{user.first_name} {user.last_name}"
+                    ).split()
+                ),
+                None,
+            )
+        if coincidencia:
+            seleccionados.append(coincidencia)
+
+    if seleccionados:
+        return seleccionados
+    return [propietario] if propietario and propietario.is_active else []
 
 
 def password_fuerte(password):

@@ -2,8 +2,9 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from django.contrib.auth.models import User
+from django.db import transaction
 from django.db.models import Count, Sum, Max, Q
-from django.utils.dateparse import parse_date
+from django.utils.dateparse import parse_date, parse_time
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.exceptions import ValidationError
@@ -28,11 +29,10 @@ from core.serializers.agenda import (
 )
 from core.utilidades import (
     buscar_paciente_publico_similar,
-    calcular_hora_termina,
     clinica_usuario,
     es_admin,
     primera_clinica,
-    profesional_publico_default,
+    profesionales_publicos,
     puede_modificar_dinero,
     puede_ver_dinero,
     puede_ver_todas_agendas,
@@ -67,6 +67,38 @@ def nombre_paciente(paciente):
         f"{paciente.nombres} {paciente.apellido_pat} "
         f"{paciente.apellido_mat or ''}"
     ).strip()
+
+
+def horario_profesional_ocupado(
+    *,
+    profesional_id,
+    fecha,
+    hora_inicio,
+    hora_termina,
+    exclude_cita_id=None,
+):
+    if validar_conflicto_cita(
+        profesional_id=profesional_id,
+        fecha=fecha,
+        hora_inicio=hora_inicio,
+        hora_termina=hora_termina,
+        exclude_id=exclude_cita_id,
+    ):
+        return True
+
+    bloqueos = BloqueoHorario.objects.filter(
+        fecha=fecha,
+        profesional_id=profesional_id,
+    ).only("hora_inicio", "hora_termina")
+    return any(
+        se_superponen(
+            hora_inicio,
+            hora_termina,
+            bloqueo.hora_inicio,
+            bloqueo.hora_termina,
+        )
+        for bloqueo in bloqueos
+    )
 
 
 def dias_hasta_cumple(fecha_nacimiento, referencia):
@@ -697,7 +729,7 @@ class BloqueoHorarioViewSet(viewsets.ModelViewSet):
 @api_view(["GET"])
 @permission_classes([permissions.AllowAny])
 def public_agenda(request):
-    fecha = request.query_params.get("fecha")
+    fecha = parse_date(request.query_params.get("fecha") or "")
     if not fecha:
         return Response({"detail": "fecha requerida"}, status=400)
 
@@ -708,46 +740,61 @@ def public_agenda(request):
             status=400,
         )
 
-    profesional = profesional_publico_default(clinica)
-    if not profesional:
+    profesionales = profesionales_publicos(clinica)
+    if not profesionales:
         return Response(
-            {"detail": "No hay profesional configurado."},
+            {"detail": "No hay profesionales configurados."},
             status=400,
         )
 
-    citas = (
-        Cita.objects.filter(
-            fecha=fecha,
-            profesional=profesional,
-        )
-        .exclude(estado="cancelado")
-        .only("hora_inicio", "hora_termina")
+    profesionales_ids = [profesional.id for profesional in profesionales]
+    citas = Cita.objects.filter(
+        fecha=fecha,
+        profesional_id__in=profesionales_ids,
+    ).exclude(estado="cancelado").only(
+        "profesional_id",
+        "hora_inicio",
+        "hora_termina",
     )
-
     bloqueos = BloqueoHorario.objects.filter(
         fecha=fecha,
-        profesional=profesional,
-    ).only("hora_inicio", "hora_termina")
+        profesional_id__in=profesionales_ids,
+    ).only("profesional_id", "hora_inicio", "hora_termina")
 
-    data = [
-        {
-            "hora_inicio": cita.hora_inicio.strftime("%H:%M:%S"),
-            "hora_termina": cita.hora_termina.strftime("%H:%M:%S"),
-            "kind": "cita",
-        }
-        for cita in citas
+    ocupaciones = {profesional_id: [] for profesional_id in profesionales_ids}
+    for cita in citas:
+        ocupaciones[cita.profesional_id].append(
+            {
+                "hora_inicio": cita.hora_inicio.strftime("%H:%M:%S"),
+                "hora_termina": cita.hora_termina.strftime("%H:%M:%S"),
+                "kind": "cita",
+            }
+        )
+    for bloqueo in bloqueos:
+        ocupaciones[bloqueo.profesional_id].append(
+            {
+                "hora_inicio": bloqueo.hora_inicio.strftime("%H:%M:%S"),
+                "hora_termina": bloqueo.hora_termina.strftime("%H:%M:%S"),
+                "kind": "bloqueo",
+            }
+        )
+
+    agendas = [
+        {"ocupaciones": ocupaciones[profesional.id]}
+        for profesional in profesionales
     ]
-
-    data += [
+    return Response(
         {
-            "hora_inicio": bloqueo.hora_inicio.strftime("%H:%M:%S"),
-            "hora_termina": bloqueo.hora_termina.strftime("%H:%M:%S"),
-            "kind": "bloqueo",
+            "fecha": fecha,
+            "agendas": agendas,
+            # Mantiene seguro al frontend anterior durante el despliegue.
+            "results": [
+                ocupacion
+                for agenda in agendas
+                for ocupacion in agenda["ocupaciones"]
+            ],
         }
-        for bloqueo in bloqueos
-    ]
-
-    return Response(data)
+    )
 
 
 @api_view(["POST"])
@@ -774,95 +821,100 @@ def public_create_cita(request):
 
     servicio = Servicio.objects.filter(
         id=servicio_id,
+        clinica=clinica,
         activo=True,
     ).first()
 
     if not servicio:
         return Response({"detail": "Servicio inválido."}, status=400)
 
-    hora_inicio_full = (
-        f"{hora_inicio}:00"
-        if len(hora_inicio) == 5
-        else hora_inicio
-    )
+    fecha_obj = parse_date(str(fecha))
+    hi = parse_time(str(hora_inicio))
+    if not fecha_obj or not hi:
+        return Response({"detail": "Fecha u hora inválida."}, status=400)
 
-    paciente = buscar_paciente_publico_similar(
-        clinica=clinica,
-        nombre=nombre,
-        telefono=telefono,
-    )
+    inicio_dt = datetime.combine(fecha_obj, hi)
+    termina_dt = inicio_dt + (servicio.duracion or timedelta(minutes=60))
+    if termina_dt.date() != fecha_obj:
+        return Response({"detail": "El servicio termina fuera del día."}, status=400)
+    ht = termina_dt.time()
 
-    if not paciente:
-        paciente = Paciente.objects.create(
-            clinica=clinica,
-            nombres=nombre,
-            apellido_pat="",
-            apellido_mat="",
-            fecha_nac=None,
-            genero="",
-            telefono=telefono,
-            correo="",
-            molestia="",
-            notas="",
-        )
-
-    profesional = profesional_publico_default(clinica)
-    if not profesional:
+    profesionales = profesionales_publicos(clinica)
+    if not profesionales:
         return Response(
-            {"detail": "No hay profesional configurado."},
+            {"detail": "No hay profesionales configurados."},
             status=400,
         )
 
-    hora_termina = calcular_hora_termina(
-        fecha,
-        hora_inicio_full,
-        servicio.duracion,
-    ).strftime("%H:%M:%S")
+    profesionales_ids = [profesional.id for profesional in profesionales]
+    with transaction.atomic():
+        bloqueados = {
+            profesional.id: profesional
+            for profesional in User.objects.select_for_update().filter(
+                id__in=profesionales_ids,
+                is_active=True,
+            ).order_by("id")
+        }
+        profesionales = [
+            bloqueados[profesional_id]
+            for profesional_id in profesionales_ids
+            if profesional_id in bloqueados
+        ]
 
-    hi = datetime.strptime(hora_inicio_full, "%H:%M:%S").time()
-    ht = datetime.strptime(hora_termina, "%H:%M:%S").time()
+        profesional = None
+        for candidato in profesionales:
+            if horario_profesional_ocupado(
+                profesional_id=candidato.id,
+                fecha=fecha_obj,
+                hora_inicio=hi,
+                hora_termina=ht,
+            ):
+                continue
 
-    if validar_conflicto_cita(
-        profesional_id=profesional.id,
-        fecha=fecha,
-        hora_inicio=hi,
-        hora_termina=ht,
-    ):
-        return Response(
-            {"detail": "Horario ya ocupado."},
-            status=409,
-        )
+            profesional = candidato
+            break
 
-    for bloqueo in BloqueoHorario.objects.filter(
-        fecha=fecha,
-        profesional=profesional,
-    ).only("hora_inicio", "hora_termina"):
-        if se_superponen(
-            hi,
-            ht,
-            bloqueo.hora_inicio,
-            bloqueo.hora_termina,
-        ):
+        if not profesional:
             return Response(
                 {"detail": "Horario no disponible."},
                 status=409,
             )
 
-    cita = Cita.objects.create(
-        paciente=paciente,
-        servicio=servicio,
-        profesional=profesional,
-        fecha=fecha,
-        hora_inicio=hi,
-        hora_termina=ht,
-        precio=servicio.precio,
-        monto_final=servicio.precio,
-        estado="reservado",
-        pagado=False,
-    )
+        paciente = buscar_paciente_publico_similar(
+            clinica=clinica,
+            nombre=nombre,
+            telefono=telefono,
+        )
 
-    guardar_bitacora(usuario=None, tipo='cita', objeto_id=cita.pk,
-                     accion='crear_publica', nuevo=snapshot_cita(cita))
+        if not paciente:
+            paciente = Paciente.objects.create(
+                clinica=clinica,
+                nombres=nombre,
+                apellido_pat="",
+                apellido_mat="",
+                fecha_nac=None,
+                genero="",
+                telefono=telefono,
+                correo="",
+                molestia="",
+                notas="",
+            )
+
+        cita = Cita.objects.create(
+            paciente=paciente,
+            servicio=servicio,
+            profesional=profesional,
+            fecha=fecha_obj,
+            hora_inicio=hi,
+            hora_termina=ht,
+            precio=servicio.precio,
+            monto_final=servicio.precio,
+            estado="reservado",
+            pagado=False,
+        )
+
+        guardar_bitacora(usuario=None, tipo='cita', objeto_id=cita.pk,
+                         accion='crear_publica', nuevo=snapshot_cita(cita))
     return Response(CitaSerializer(cita).data, status=201)
 
 
